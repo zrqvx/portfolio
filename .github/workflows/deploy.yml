@@ -1,0 +1,142 @@
+name: Build & Deploy Static Portfolio to VPS (PM2 Port 3000)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-portfolio-production
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    name: Build Static Next.js & Serve via PM2 on :3000
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build static Next.js export (./out)
+        run: npm run build
+
+      - name: Package static build & PM2 config
+        run: |
+          tar -czf release.tar.gz out ecosystem.config.cjs package.json
+
+      - name: Prepare target directory on Server
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: 22
+          script: |
+            mkdir -p ~/aditia-portfolio
+
+      - name: Upload release bundle to Server
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: 22
+          source: "release.tar.gz"
+          target: "~/aditia-portfolio"
+
+      - name: Extract & start/reload PM2 static server on port 3000
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: 22
+          script: |
+            set -e
+            cd ~/aditia-portfolio
+
+            # Bersihkan folder out lama & ekstrak build terbaru
+            rm -rf out
+            tar -xzf release.tar.gz
+            rm -f release.tar.gz
+
+            # Pastikan PM2 tersedia di PATH (mendukung NVM / global npm)
+            export PATH="$PATH:/usr/local/bin:$HOME/.npm-global/bin"
+            if [ -s "$HOME/.nvm/nvm.sh" ]; then
+              . "$HOME/.nvm/nvm.sh"
+            fi
+
+            if ! command -v pm2 >/dev/null 2>&1; then
+              npm install -g pm2
+            fi
+
+            # Jalankan atau reload PM2 serve di port 3000
+            if pm2 describe aditia-portfolio >/dev/null 2>&1; then
+              pm2 reload ecosystem.config.cjs --update-env
+            else
+              pm2 start ecosystem.config.cjs
+            fi
+
+            pm2 save
+            pm2 status aditia-portfolio
+
+      - name: Send Telegram Deployment Notification
+        if: always()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          JOB_STATUS: ${{ job.status }}
+          COMMIT_MSG: ${{ github.event.head_commit.message || 'Manual workflow trigger' }}
+        run: |
+          if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+            echo "Telegram secrets not set, skipping notification."
+            exit 0
+          fi
+
+          SHORT_SHA="${GITHUB_SHA::7}"
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          FIRST_LINE_MSG=$(printf "%s" "$COMMIT_MSG" | head -n 1)
+          TIMESTAMP=$(TZ="Asia/Jakarta" date "+%d %b %Y, %H:%M WIB")
+
+          if [ "$JOB_STATUS" = "success" ]; then
+            STATUS_HEADER="✅ *Deploy Berhasil — Portfolio*"
+            ENDPOINT_INFO="🌐 Port: \`3000\` (PM2 \`aditia-portfolio\`)"
+          elif [ "$JOB_STATUS" = "cancelled" ]; then
+            STATUS_HEADER="⚪ *Deploy Dibatalkan — Portfolio*"
+            ENDPOINT_INFO="ℹ️ Workflow dihentikan sebelum selesai"
+          else
+            STATUS_HEADER="❌ *Deploy Gagal — Portfolio*"
+            ENDPOINT_INFO="⚠️ Cek log GitHub Actions untuk detail error"
+          fi
+
+          PAYLOAD=$(jq -n \
+            --arg chat_id "$TELEGRAM_CHAT_ID" \
+            --arg status_header "$STATUS_HEADER" \
+            --arg repo "$GITHUB_REPOSITORY" \
+            --arg branch "$GITHUB_REF_NAME" \
+            --arg actor "$GITHUB_ACTOR" \
+            --arg sha "$SHORT_SHA" \
+            --arg msg "$FIRST_LINE_MSG" \
+            --arg endpoint "$ENDPOINT_INFO" \
+            --arg time "$TIMESTAMP" \
+            --arg url "$RUN_URL" \
+            '{
+              chat_id: $chat_id,
+              disable_web_page_preview: true,
+              text: "\($status_header)\n\n📦 Repo: \($repo) (\($branch))\n👤 Oleh: \($actor)\n🔖 Commit: \($sha) — \($msg)\n\($endpoint)\n🕒 Waktu: \($time)\n\n🔗 Log Actions: \($url)"
+            }')
+
+          curl -sS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD" > /dev/null
