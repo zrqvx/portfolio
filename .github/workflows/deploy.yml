@@ -65,14 +65,27 @@ jobs:
           script: |
             set -e
 
-            # Load NVM & aktifkan Node LTS
+            # Load NVM & aktifkan Node (nonaktifkan set -e sementara karena nvm.sh sering mengembalikan exit non-zero)
+            set +e
             export NVM_DIR="$HOME/.nvm"
             export PATH="$PATH:/usr/local/bin:$HOME/.npm-global/bin"
 
             if [ -s "$NVM_DIR/nvm.sh" ]; then
-              . "$NVM_DIR/nvm.sh"
-              nvm use --lts
+              . "$NVM_DIR/nvm.sh" --no-use
+              if ! nvm use --lts >/dev/null 2>&1; then
+                if ! nvm use default >/dev/null 2>&1; then
+                  if ! nvm use node >/dev/null 2>&1; then
+                    LATEST_NODE=$(ls -1 "$NVM_DIR/versions/node" 2>/dev/null | sort -V | tail -n 1)
+                    if [ -n "$LATEST_NODE" ]; then
+                      nvm use "$LATEST_NODE"
+                    else
+                      nvm install --lts
+                    fi
+                  fi
+                fi
+              fi
             fi
+            set -e
 
             node -v
             npm -v
